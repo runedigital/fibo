@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Commodore 64 Emulator</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #000;
+            font-family: 'Courier New', monospace;
+            overflow: hidden;
+            touch-action: none;
+        }
+        #container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            padding: 10px;
+        }
+        #screen {
+            border: 4px solid #8b7355;
+            background: #3e31a2;
+            image-rendering: pixelated;
+            image-rendering: crisp-edges;
+            max-width: 100%;
+            height: auto;
+        }
+        #controls {
+            margin-top: 10px;
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+        button {
+            background: #8b7355;
+            color: #fff;
+            border: none;
+            padding: 10px 20px;
+            font-family: 'Courier New', monospace;
+            font-size: 14px;
+            cursor: pointer;
+            border-radius: 4px;
+        }
+        button:active { background: #6b5335; }
+        #keyboard {
+            margin-top: 10px;
+            display: grid;
+            grid-template-columns: repeat(10, 1fr);
+            gap: 4px;
+            max-width: 640px;
+            width: 100%;
+        }
+        .key {
+            background: #666;
+            color: #fff;
+            border: 2px solid #444;
+            padding: 10px 5px;
+            font-size: 12px;
+            text-align: center;
+            cursor: pointer;
+            user-select: none;
+        }
+        .key:active { background: #888; }
+        .key-wide { grid-column: span 2; }
+        #fileInput { display: none; }
+        #info {
+            color: #8b7355;
+            margin-top: 10px;
+            font-size: 12px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <canvas id="screen" width="320" height="200"></canvas>
+        <div id="controls">
+            <button onclick="loadFile()">Load Game (.prg)</button>
+            <button onclick="reset()">Reset</button>
+            <button onclick="toggleKeyboard()">Toggle Keyboard</button>
+        </div>
+        <div id="info">Commodore 64 Emulator - Ready.</div>
+        <div id="keyboard" style="display: none;"></div>
+        <input type="file" id="fileInput" accept=".prg,.PRG" onchange="handleFile(event)">
+    </div>
+
+    <script>
+        // ===== C64 EMULATOR =====
+
+        // 6502 CPU Emulator
+        class CPU6502 {
+            constructor(memory) {
+                this.mem = memory;
+                this.A = 0;      // Accumulator
+                this.X = 0;      // X Register
+                this.Y = 0;      // Y Register
+                this.PC = 0;     // Program Counter
+                this.SP = 0xFF;  // Stack Pointer
+                this.P = 0x20;   // Processor Status
+                this.cycles = 0;
+            }
+
+            reset() {
+                this.PC = this.mem[0xFFFC] | (this.mem[0xFFFD] << 8);
+                this.SP = 0xFF;
+                this.P = 0x20;
+            }
+
+            getFlag(flag) {
+                return (this.P & flag) !== 0;
+            }
+
+            setFlag(flag, value) {
+                if (value) this.P |= flag;
+                else this.P &= ~flag;
+            }
+
+            // Flag bits
+            get C() { return this.P & 0x01; }
+            set C(v) { this.setFlag(0x01, v); }
+            get Z() { return this.P & 0x02; }
+            set Z(v) { this.setFlag(0x02, v); }
+            get I() { return this.P & 0x04; }
+            set I(v) { this.setFlag(0x04, v); }
+            get D() { return this.P & 0x08; }
+            set D(v) { this.setFlag(0x08, v); }
+            get V() { return this.P & 0x40; }
+            set V(v) { this.setFlag(0x40, v); }
+            get N() { return this.P & 0x80; }
+            set N(v) { this.setFlag(0x80, v); }
+
+            updateZN(value) {
+                this.Z = (value & 0xFF) === 0;
+                this.N = (value & 0x80) !== 0;
+            }
+
+            read(addr) {
+                return this.mem[addr & 0xFFFF];
+            }
+
+            write(addr, value) {
+                this.mem[addr & 0xFFFF] = value & 0xFF;
+            }
+
+            push(value) {
+                this.write(0x100 + this.SP, value);
+                this.SP = (this.SP - 1) & 0xFF;
+            }
+
+            pop() {
+                this.SP = (this.SP + 1) & 0xFF;
+                return this.read(0x100 + this.SP);
+            }
+
+            step() {
+                const opcode = this.read(this.PC++);
+                this.execute(opcode);
+            }
+
+            execute(opcode) {
+                // Simplified instruction set - most common opcodes
+                switch(opcode) {
+                    // LDA
+                    case 0xA9: this.A = this.read(this.PC++); this.updateZN(this.A); break; // Immediate
+                    case 0xA5: this.A = this.read(this.read(this.PC++)); this.updateZN(this.A); break; // Zero Page
+                    case 0xAD: { const addr = this.read(this.PC++) | (this.read(this.PC++) << 8); this.A = this.read(addr); this.updateZN(this.A); } break; // Absolute
+
+                    // LDX
+                    case 0xA2: this.X = this.read(this.PC++); this.updateZN(this.X); break;
+                    case 0xA6: this.X = this.read(this.read(this.PC++)); this.updateZN(this.X); break;
+                    case 0xAE: { const addr = this.read(this.PC++) | (this.read(this.PC++) << 8); this.X = this.read(addr); this.updateZN(this.X); } break;
+
+                    // LDY
+                    case 0xA0: this.Y = this.read(this.PC++); this.updateZN(this.Y); break;
+                    case 0xA4: this.Y = this.read(this.read(this.PC++)); this.updateZN(this.Y); break;
+                    case 0xAC: { const addr = this.read(this.PC++) | (this.read(this.PC++) << 8); this.Y = this.read(addr); this.updateZN(this.Y); } break;
+
+                    // STA
+                    case 0x85: this.write(this.read(this.PC++), this.A); break;
+                    case 0x8D: { const addr = this.read(this.PC++) | (this.read(this.PC++) << 8); this.write(addr, this.A); } break;
+                    case 0x91: { const zp = this.read(this.PC++); const addr = (this.read(zp) | (this.read((zp+1)&0xFF) << 8)) + this.Y; this.write(addr, this.A); } break;
+
+                    // STX
+                    case 0x86: this.write(this.read(this.PC++), this.X); break;
+                    case 0x8E: { const addr = this.read(this.PC++) | (this.read(this.PC++) << 8); this.write(addr, this.X); } break;
+
+                    // STY
+                    case 0x84: this.write(this.read(this.PC++), this.Y); break;
+                    case 0x8C: { const addr = this.read(this.PC++) | (this.read(this.PC++) << 8); this.write(addr, this.Y); } break;
+
+                    // JMP
+                    case 0x4C: this.PC = this.read(this.PC) | (this.read(this.PC + 1) << 8); break;
+                    case 0x6C: { const addr = this.read(this.PC) | (this.read(this.PC + 1) << 8); this.PC = this.read(addr) | (this.read(addr + 1) << 8); } break;
+
+                    // JSR
+                    case 0x20: {
+                        const addr = this.read(this.PC) | (this.read(this.PC + 1) << 8);
+                        this.PC++;
+                        this.push((this.PC >> 8) & 0xFF);
+                        this.push(this.PC & 0xFF);
+                        this.PC = addr;
+                    } break;
+
+                    // RTS
+                    case 0x60: {
+                        const lo = this.pop();
+                        const hi = this.pop();
+                        this.PC = (lo | (hi << 8)) + 1;
+                    } break;
+
+                    // BNE
+                    case 0xD0: {
+                        const offset = this.read(this.PC++);
+                        if (!this.Z) this.PC += (offset & 0x80) ? offset - 256 : offset;
+                    } break;
+
+                    // BEQ
+                    case 0xF0: {
+                        const offset = this.read(this.PC++);
+                        if (this.Z) this.PC += (offset & 0x80) ? offset - 256 : offset;
+                    } break;
+
+                    // BCS
+                    case 0xB0: {
+                        const offset = this.read(this.PC++);
+                        if (this.C) this.PC += (offset & 0x80) ? offset - 256 : offset;
+                    } break;
+
+                    // BCC
+                    case 0x90: {
+                        const offset = this.read(this.PC++);
+                        if (!this.C) this.PC += (offset & 0x80) ? offset - 256 : offset;
+                    } break;
+
+                    // INX
+                    case 0xE8: this.X = (this.X + 1) & 0xFF; this.updateZN(this.X); break;
+
+                    // INY
+                    case 0xC8: this.Y = (this.Y + 1) & 0xFF; this.updateZN(this.Y); break;
+
+                    // DEX
+                    case 0xCA: this.X = (this.X - 1) & 0xFF; this.updateZN(this.X); break;
+
+                    // DEY
+                    case 0x88: this.Y = (this.Y - 1) & 0xFF; this.updateZN(this.Y); break;
+
+                    // CMP
+                    case 0xC9: {
+                        const value = this.read(this.PC++);
+                        const result = this.A - value;
+                        this.C = this.A >= value;
+                        this.updateZN(result);
+                    } break;
+
+                    // CPX
+                    case 0xE0: {
+                        const value = this.read(this.PC++);
+                        const result = this.X - value;
+                        this.C = this.X >= value;
+                        this.updateZN(result);
+                    } break;
+
+                    // CPY
+                    case 0xC0: {
+                        const value = this.read(this.PC++);
+                        const result = this.Y - value;
+                        this.C = this.Y >= value;
+                        this.updateZN(result);
+                    } break;
+
+                    // SEC
+                    case 0x38: this.C = true; break;
+
+                    // CLC
+                    case 0x18: this.C = false; break;
+
+                    // SEI
+                    case 0x78: this.I = true; break;
+
+                    // CLI
+                    case 0x58: this.I = false; break;
+
+                    // NOP
+                    case 0xEA: break;
+
+                    // BRK
+                    case 0x00: return false;
+
+                    default:
+                        // Unknown opcode - just increment PC
+                        break;
+                }
+                return true;
+            }
+        }
+
+        // C64 System
+        class C64 {
+            constructor() {
+                this.memory = new Uint8Array(65536);
+                this.screen = new Uint8Array(1000); // Text screen memory (40x25)
+                this.colorRam = new Uint8Array(1000);
+                this.cpu = new CPU6502(this.memory);
+
+                // C64 Colors
+                this.colors = [
+                    '#000000', '#FFFFFF', '#880000', '#AAFFEE',
+                    '#CC44CC', '#00CC55', '#0000AA', '#EEEE77',
+                    '#DD8855', '#664400', '#FF7777', '#333333',
+                    '#777777', '#AAFF66', '#0088FF', '#BBBBBB'
+                ];
+
+                this.canvas = document.getElementById('screen');
+                this.ctx = this.canvas.getContext('2d');
+                this.running = false;
+
+                // Keyboard matrix
+                this.keyMatrix = new Array(8).fill(0).map(() => new Array(8).fill(0));
+
+                this.init();
+            }
+
+            init() {
+                // Initialize memory with C64 ROM patterns
+                // Screen memory at $0400
+                this.clearScreen();
+
+                // Set up initial state
+                this.memory[0xFFFC] = 0x00;
+                this.memory[0xFFFD] = 0x08;
+
+                // Add simple BASIC interpreter stub at $0800
+                this.addBasicStub();
+
+                this.cpu.reset();
+                this.render();
+            }
+
+            addBasicStub() {
+                // Simple program that writes to screen
+                const stub = [
+                    0xA9, 0x93,       // LDA #$93 (clear screen character)
+                    0x20, 0xD2, 0xFF, // JSR $FFD2 (CHROUT)
+                    0xA2, 0x00,       // LDX #$00
+                    0xA9, 0x01,       // LDA #$01 (white)
+                    0x9D, 0x00, 0x04, // STA $0400,X (screen)
+                    0xE8,             // INX
+                    0xE0, 0x28,       // CPX #$28
+                    0xD0, 0xF7,       // BNE loop
+                    0x4C, 0x11, 0x08  // JMP $0811 (loop forever)
+                ];
+
+                for (let i = 0; i < stub.length; i++) {
+                    this.memory[0x0800 + i] = stub[i];
+                }
+            }
+
+            clearScreen() {
+                this.screen.fill(32); // Fill with spaces
+                this.colorRam.fill(14); // Light blue
+            }
+
+            writeScreen(addr, value) {
+                const offset = addr - 0x0400;
+                if (offset >= 0 && offset < 1000) {
+                    this.screen[offset] = value;
+                }
+            }
+
+            loadPRG(data) {
+                // PRG format: first 2 bytes are load address
+                const loadAddr = data[0] | (data[1] << 8);
+
+                for (let i = 2; i < data.length; i++) {
+                    this.memory[loadAddr + i - 2] = data[i];
+                }
+
+                // Set PC to load address
+                this.cpu.PC = loadAddr;
+
+                document.getElementById('info').textContent =
+                    `Loaded ${data.length - 2} bytes at $${loadAddr.toString(16).toUpperCase()}`;
+
+                return loadAddr;
+            }
+
+            step() {
+                // Execute one instruction
+                if (!this.cpu.execute(this.memory[this.cpu.PC])) {
+                    this.running = false;
+                    return false;
+                }
+                this.cpu.PC = (this.cpu.PC + 1) & 0xFFFF;
+
+                // Update screen memory
+                for (let i = 0; i < 1000; i++) {
+                    const memValue = this.memory[0x0400 + i];
+                    if (memValue !== this.screen[i]) {
+                        this.screen[i] = memValue;
+                    }
+                }
+
+                return true;
+            }
+
+            run() {
+                this.running = true;
+                this.runLoop();
+            }
+
+            runLoop() {
+                if (!this.running) return;
+
+                // Execute multiple instructions per frame for speed
+                for (let i = 0; i < 1000; i++) {
+                    if (!this.step()) {
+                        this.running = false;
+                        break;
+                    }
+                }
+
+                this.render();
+                requestAnimationFrame(() => this.runLoop());
+            }
+
+            stop() {
+                this.running = false;
+            }
+
+            render() {
+                const charWidth = 8;
+                const charHeight = 8;
+
+                // Clear with border color
+                this.ctx.fillStyle = this.colors[14]; // Light blue
+                this.ctx.fillRect(0, 0, 320, 200);
+
+                // Draw text screen (40x25 characters)
+                for (let row = 0; row < 25; row++) {
+                    for (let col = 0; col < 40; col++) {
+                        const offset = row * 40 + col;
+                        const charCode = this.screen[offset];
+                        const color = this.colorRam[offset];
+
+                        const x = col * charWidth;
+                        const y = row * charHeight;
+
+                        // Draw character (simplified - just colored blocks)
+                        if (charCode !== 32) {
+                            this.ctx.fillStyle = this.colors[color % 16];
+                            this.ctx.fillRect(x, y, charWidth, charHeight);
+
+                            // Draw simple character representation
+                            this.ctx.fillStyle = '#000';
+                            this.ctx.font = '8px monospace';
+                            this.ctx.fillText(String.fromCharCode(charCode), x + 1, y + 7);
+                        }
+                    }
+                }
+            }
+
+            keyDown(key) {
+                // Simplified keyboard handling
+                const keyCode = key.charCodeAt(0);
+                const addr = 0x0400 + (Math.random() * 100 | 0);
+                this.memory[addr] = keyCode;
+            }
+        }
+
+        // Global emulator instance
+        let c64;
+
+        // Initialize
+        window.onload = () => {
+            c64 = new C64();
+            setupVirtualKeyboard();
+            c64.run();
+        };
+
+        function setupVirtualKeyboard() {
+            const keyboard = document.getElementById('keyboard');
+            const keys = [
+                '1','2','3','4','5','6','7','8','9','0',
+                'Q','W','E','R','T','Y','U','I','O','P',
+                'A','S','D','F','G','H','J','K','L',';',
+                'Z','X','C','V','B','N','M',',','.',  '/',
+                'SPACE', 'RETURN'
+            ];
+
+            keys.forEach(key => {
+                const btn = document.createElement('div');
+                btn.className = 'key';
+                if (key === 'SPACE' || key === 'RETURN') {
+                    btn.className += ' key-wide';
+                }
+                btn.textContent = key;
+                btn.onclick = () => {
+                    if (key === 'SPACE') {
+                        c64.keyDown(' ');
+                    } else if (key === 'RETURN') {
+                        c64.keyDown('\n');
+                    } else {
+                        c64.keyDown(key);
+                    }
+                };
+                keyboard.appendChild(btn);
+            });
+        }
+
+        function loadFile() {
+            document.getElementById('fileInput').click();
+        }
+
+        function handleFile(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                const data = new Uint8Array(e.target.result);
+                c64.stop();
+                c64.init();
+                c64.loadPRG(data);
+                c64.run();
+            };
+            reader.readAsArrayBuffer(file);
+        }
+
+        function reset() {
+            c64.stop();
+            c64 = new C64();
+            c64.run();
+            document.getElementById('info').textContent = 'Commodore 64 Emulator - Reset.';
+        }
+
+        function toggleKeyboard() {
+            const kb = document.getElementById('keyboard');
+            kb.style.display = kb.style.display === 'none' ? 'grid' : 'none';
+        }
+
+        // Physical keyboard support
+        document.addEventListener('keydown', (e) => {
+            if (e.key.length === 1) {
+                c64.keyDown(e.key);
+            }
+        });
+    </script>
+</body>
+</html>

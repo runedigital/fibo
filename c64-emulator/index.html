@@ -73,23 +73,188 @@
             font-size: 12px;
             text-align: center;
         }
+        #fileBrowser {
+            display: none;
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: #3e31a2;
+            border: 4px solid #8b7355;
+            padding: 20px;
+            max-width: 90%;
+            max-height: 80vh;
+            overflow-y: auto;
+            z-index: 1000;
+        }
+        #fileBrowser h3 {
+            color: #fff;
+            margin-bottom: 10px;
+            text-align: center;
+        }
+        .file-item {
+            background: #666;
+            color: #fff;
+            padding: 10px;
+            margin: 5px 0;
+            cursor: pointer;
+            border: 2px solid #444;
+        }
+        .file-item:hover {
+            background: #888;
+        }
+        #overlay {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.8);
+            z-index: 999;
+        }
     </style>
 </head>
 <body>
+    <div id="overlay" onclick="closeFileBrowser()"></div>
+    <div id="fileBrowser">
+        <h3>Select File from Disk</h3>
+        <div id="fileList"></div>
+    </div>
+
     <div id="container">
         <canvas id="screen" width="320" height="200"></canvas>
         <div id="controls">
-            <button onclick="loadFile()">Load Game (.prg)</button>
+            <button onclick="loadFile()">Load Game (.prg/.d64)</button>
             <button onclick="reset()">Reset</button>
             <button onclick="toggleKeyboard()">Toggle Keyboard</button>
         </div>
         <div id="info">Commodore 64 Emulator - Ready.</div>
         <div id="keyboard" style="display: none;"></div>
-        <input type="file" id="fileInput" accept=".prg,.PRG" onchange="handleFile(event)">
+        <input type="file" id="fileInput" accept=".prg,.PRG,.d64,.D64" onchange="handleFile(event)">
     </div>
 
     <script>
         // ===== C64 EMULATOR =====
+
+        // D64 Disk Image Parser
+        class D64Parser {
+            constructor(data) {
+                this.data = data;
+                this.files = [];
+                this.parseDisk();
+            }
+
+            parseDisk() {
+                // D64 format: Track 18 contains the directory
+                const track = 18;
+                const sector = 1;
+                const offset = this.getOffset(track, sector);
+
+                let dirTrack = track;
+                let dirSector = sector;
+
+                // Read directory entries
+                while (dirTrack !== 0) {
+                    const dirOffset = this.getOffset(dirTrack, dirSector);
+
+                    // Each sector has 8 directory entries (32 bytes each)
+                    for (let i = 0; i < 8; i++) {
+                        const entryOffset = dirOffset + (i * 32);
+                        const fileType = this.data[entryOffset + 2];
+
+                        // Check if entry is valid (not deleted/empty)
+                        if (fileType !== 0 && (fileType & 0x80)) {
+                            const fileName = this.readFileName(entryOffset);
+                            const startTrack = this.data[entryOffset + 3];
+                            const startSector = this.data[entryOffset + 4];
+                            const blocks = this.data[entryOffset + 30] | (this.data[entryOffset + 31] << 8);
+
+                            if (fileName && startTrack !== 0) {
+                                this.files.push({
+                                    name: fileName,
+                                    type: this.getFileType(fileType),
+                                    track: startTrack,
+                                    sector: startSector,
+                                    blocks: blocks
+                                });
+                            }
+                        }
+                    }
+
+                    // Next directory sector
+                    dirTrack = this.data[dirOffset];
+                    dirSector = this.data[dirOffset + 1];
+                }
+            }
+
+            readFileName(offset) {
+                let name = '';
+                for (let i = 0; i < 16; i++) {
+                    const char = this.data[offset + 5 + i];
+                    if (char === 0xA0 || char === 0) break; // Padding
+                    name += String.fromCharCode(char);
+                }
+                return name.trim();
+            }
+
+            getFileType(type) {
+                const types = ['DEL', 'SEQ', 'PRG', 'USR', 'REL'];
+                return types[type & 0x07] || 'UNK';
+            }
+
+            getOffset(track, sector) {
+                // Calculate offset for track/sector
+                let offset = 0;
+                for (let t = 1; t < track; t++) {
+                    offset += this.getSectorsPerTrack(t) * 256;
+                }
+                offset += sector * 256;
+                return offset;
+            }
+
+            getSectorsPerTrack(track) {
+                if (track <= 17) return 21;
+                if (track <= 24) return 19;
+                if (track <= 30) return 18;
+                return 17;
+            }
+
+            extractFile(fileInfo) {
+                const fileData = [];
+                let track = fileInfo.track;
+                let sector = fileInfo.sector;
+
+                // Follow the chain of sectors
+                while (track !== 0) {
+                    const offset = this.getOffset(track, sector);
+                    const nextTrack = this.data[offset];
+                    const nextSector = this.data[offset + 1];
+
+                    // Read data from this sector
+                    const dataStart = offset + 2;
+                    const dataEnd = (nextTrack === 0)
+                        ? offset + nextSector + 1  // Last sector
+                        : offset + 256;             // Full sector
+
+                    for (let i = dataStart; i < dataEnd; i++) {
+                        fileData.push(this.data[i]);
+                    }
+
+                    track = nextTrack;
+                    sector = nextSector;
+
+                    // Safety check to prevent infinite loops
+                    if (fileData.length > 200000) break;
+                }
+
+                // Convert to PRG format (add load address)
+                if (fileData.length >= 2) {
+                    return new Uint8Array(fileData);
+                }
+                return null;
+            }
+        }
 
         // 6502 CPU Emulator
         class CPU6502 {
@@ -473,6 +638,7 @@
 
         // Global emulator instance
         let c64;
+        let currentD64Parser = null;
 
         // Initialize
         window.onload = () => {
@@ -519,15 +685,73 @@
             const file = event.target.files[0];
             if (!file) return;
 
+            const fileName = file.name.toLowerCase();
             const reader = new FileReader();
+
             reader.onload = (e) => {
                 const data = new Uint8Array(e.target.result);
-                c64.stop();
-                c64.init();
-                c64.loadPRG(data);
-                c64.run();
+
+                // Check if it's a D64 file
+                if (fileName.endsWith('.d64')) {
+                    currentD64Parser = new D64Parser(data);
+
+                    if (currentD64Parser.files.length === 0) {
+                        document.getElementById('info').textContent = 'No files found in D64 image!';
+                        return;
+                    }
+
+                    // Show file browser
+                    showFileBrowser(currentD64Parser.files);
+                } else {
+                    // Assume it's a PRG file
+                    c64.stop();
+                    c64.init();
+                    c64.loadPRG(data);
+                    c64.run();
+                }
             };
             reader.readAsArrayBuffer(file);
+        }
+
+        function showFileBrowser(files) {
+            const fileList = document.getElementById('fileList');
+            fileList.innerHTML = '';
+
+            files.forEach((file, index) => {
+                const item = document.createElement('div');
+                item.className = 'file-item';
+                item.textContent = `${file.name} (${file.type}, ${file.blocks} blocks)`;
+                item.onclick = () => loadFileFromD64(index);
+                fileList.appendChild(item);
+            });
+
+            document.getElementById('overlay').style.display = 'block';
+            document.getElementById('fileBrowser').style.display = 'block';
+        }
+
+        function closeFileBrowser() {
+            document.getElementById('overlay').style.display = 'none';
+            document.getElementById('fileBrowser').style.display = 'none';
+        }
+
+        function loadFileFromD64(fileIndex) {
+            if (!currentD64Parser) return;
+
+            const fileInfo = currentD64Parser.files[fileIndex];
+            const fileData = currentD64Parser.extractFile(fileInfo);
+
+            if (fileData) {
+                closeFileBrowser();
+                c64.stop();
+                c64.init();
+                c64.loadPRG(fileData);
+                c64.run();
+
+                document.getElementById('info').textContent =
+                    `Loaded: ${fileInfo.name} (${fileData.length} bytes)`;
+            } else {
+                document.getElementById('info').textContent = 'Error loading file!';
+            }
         }
 
         function reset() {
